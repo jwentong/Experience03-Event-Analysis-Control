@@ -1,81 +1,80 @@
+"""学生任务：按README状态表修改Call并调用框架服务；收号、忙线、振铃、应答激活真实话路、挂机释放。"""
 from src.numbering import analyze_number
 
+VALID_DIAL_PLAN = {"1001", "1002", "1003"}
 
-def handle_call_event(c, e, s, actions):
-    evt_kind = e["kind"]
-    cur_state = c.state
-    dial_plan = ["1001", "1002", "1003", "1004"]
-
-    if cur_state == "ENDED":
+def handle_call_event(c,e,s,actions):
+    if c.state == "COLLECTING" and e["kind"] == "OFFHOOK":
+        s.action(actions, "DIAL_TONE", subscriber=c.caller)
+        s.arm(c, "DIAL", delay=5000)
         return
 
-    # 挂机事件 ONHOOK
-    if evt_kind == "ONHOOK":
-        if cur_state in ("COLLECTING", "RINGING"):
-            s.finish(c, reason="CALLER_CANCEL")
-            s.action(actions, "RELEASE")
-        elif cur_state == "CONNECTED":
-            s.finish(c, reason="NORMAL_CLEAR")
-            s.action(actions, "RELEASE")
-        c.state = "ENDED"
-        return
-
-    # RINGING状态：被叫OFFHOOK应答，优先匹配，直接return，不会流到后面OFFHOOK处理
-    if cur_state == "RINGING":
-        if evt_kind == "OFFHOOK" and e["user"] == c.callee:
-            s.cancel(c)
-            success = s.activate(c)
-            if success:
-                c.state = "CONNECTED"
-                s.action(actions, "STOP_RING")
-                s.action(actions, "CONNECT")
-            else:
-                s.finish(c, reason="NETWORK_BUSY")
-                s.action(actions, "FAIL_TONE")
-                c.state = "ENDED"
-        return
-
-    # COLLECTING，处理 DIGIT拨号
-    if cur_state == "COLLECTING":
-        if evt_kind == "DIGIT":
+    elif c.state == "COLLECTING":
+        if e["kind"] == "DIGIT":
+            if len(c.digits) == 0:
+                s.action(actions, "STOP_DIAL_TONE", subscriber=c.caller)
             c.digits += e["value"]
-            s.action(actions, "STOP_DIAL_TONE")
-
-            res = analyze_number(c.digits, dial_plan, int(c.caller))
-
+            res = analyze_number(c.digits, VALID_DIAL_PLAN, c.caller)
+            
             if res == "INCOMPLETE":
                 return
-
-            if res in ("INVALID", "SELF_CALL"):
+                
+            elif res == "INVALID" or res == "SELF_CALL":
+                s.action(actions, "FAIL_TONE", subscriber=c.caller)
                 s.finish(c, reason=res)
-                s.action(actions, "FAIL_TONE")
-                c.state = "ENDED"
                 return
-
-            if res == "LOCAL":
-                callee = c.digits
-                ok = s.reserve(c, callee)
+                
+            elif res == "LOCAL":
+                target = c.digits
+                ok = s.reserve(c, target)
                 if not ok:
+                    s.action(actions, "BUSY_TONE", subscriber=c.caller)
                     s.finish(c, reason="USER_BUSY")
-                    s.action(actions, "BUSY_TONE")
-                    c.state = "ENDED"
                     return
-                s.cancel(c)
-                c.callee = callee
+                
                 c.state = "RINGING"
-                s.arm(c, kind="RING", delay=10000)
-                s.action(actions, "RING")
-                s.action(actions, "RINGBACK")
-        # =========关键修复点=========
-        # 场景DIAL_TIMEOUT：状态已经是COLLECTING，收到OFFHOOK，digits为空，需要arm DIAL定时器
-        if evt_kind == "OFFHOOK" and len(c.digits) == 0:
-            s.action(actions, "DIAL_TONE")
-            s.arm(c, kind="DIAL", delay=5000)
-        return
+                c.callee = target
+                s.action(actions, "RING", subscriber=target)
+                s.action(actions, "RINGBACK", subscriber=c.caller)
+                s.cancel(c) 
+                s.arm(c, "RING", delay=10000)
+                return
+                
+        elif e["kind"] == "ONHOOK":
+            s.action(actions, "STOP_DIAL_TONE", subscriber=c.caller)
+            s.finish(c, reason="CALLER_CANCEL")
+            return
 
-    # 真正空闲状态进来的OFFHOOK（其他场景）
-    if evt_kind == "OFFHOOK":
-        c.state = "COLLECTING"
-        s.action(actions, "DIAL_TONE")
-        s.arm(c, kind="DIAL", delay=5000)
-    return
+    elif c.state == "RINGING":
+        if e["kind"] == "OFFHOOK":
+            if e.get("user") == c.callee:
+                s.cancel(c) 
+                s.action(actions, "STOP_RING", subscriber=c.callee)
+                s.action(actions, "STOP_RINGBACK", subscriber=c.caller)
+                
+                if s.activate(c):
+                    s.action(actions, "CONNECT", caller=c.caller, callee=c.callee)
+                    c.state = "CONNECTED"
+                else:
+                    s.action(actions, "FAIL_TONE", subscriber=c.caller)
+                    s.finish(c, reason="NETWORK_BUSY")
+                return
+                
+        elif e["kind"] == "ONHOOK":
+            s.cancel(c)
+            s.action(actions, "STOP_RING", subscriber=c.callee)
+            s.action(actions, "STOP_RINGBACK", subscriber=c.caller)
+            if e["user"] == c.caller:
+                s.finish(c, reason="CALLER_CANCEL")
+            else:
+                s.finish(c, reason="CALLEE_CANCEL")
+            return
+
+    elif c.state == "CONNECTED":
+        if e["kind"] == "ONHOOK":
+            s.action(actions, "RELEASE", caller=c.caller, callee=c.callee)
+            s.finish(c, reason="NORMAL_CLEAR")
+            return
+
+    elif c.state == "ENDED":
+        return
